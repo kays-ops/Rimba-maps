@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="id"><head><meta charset="utf-8"><title>RimbaMap</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+html,body{height:100%;margin:0;font-family:system-ui,sans-serif}
+#map{position:absolute;inset:0}
+#top{position:absolute;top:0;left:0;right:0;z-index:1000;display:flex;gap:8px;align-items:center;padding:8px;padding-top:calc(8px + env(safe-area-inset-top,0px));background:#fffd;font-size:13px}
+#top select{flex:1;padding:6px;font-size:14px}
+#bar{position:absolute;bottom:0;left:0;right:0;z-index:1000;display:flex;gap:6px;overflow-x:auto;padding:8px;padding-bottom:calc(8px + env(safe-area-inset-bottom,0px));background:#fffe}
+#bar button{flex:none;border:1px solid #ccc;background:#fff;border-radius:10px;padding:8px 10px;font-size:13px}
+#bar button.on{background:#2e7d32;color:#fff;border-color:#2e7d32}
+.panel{position:absolute;left:8px;right:8px;bottom:calc(72px + env(safe-area-inset-bottom,0px));z-index:1000;background:#fffe;border-radius:12px;padding:10px;font-size:13px;display:none;max-height:35vh;overflow:auto}
+#cp{text-align:center}
+#arrow{font-size:64px;line-height:64px;display:inline-block;transition:transform .2s}
+dialog{border:none;border-radius:12px;width:min(92vw,360px)}
+dialog input{width:100%;box-sizing:border-box;margin:3px 0 8px;padding:7px;font-size:14px}
+</style></head><body>
+<div id="map"></div>
+<div id="top"><select id="bm"></select><span id="acc">GPS: menunggu…</span></div>
+<div id="hint" class="panel" style="bottom:calc(72px + env(safe-area-inset-bottom,0px))"></div>
+<div id="cp" class="panel"><div id="arrow">⬆️</div><div id="cinfo">Pilih titik lalu tekan 🧭 Tuju</div></div>
+<div id="wp" class="panel"><div id="winfo">Memuat…</div><button onclick="toggleRadar()">Radar hujan on/off</button></div>
+<div id="bar">
+<button onclick="locate()">📍 Lokasi</button>
+<button id="b-point" onclick="setMode('point')">➕ Titik</button>
+<button id="b-line" onclick="setMode('line')">〰 Garis</button>
+<button id="b-polygon" onclick="setMode('polygon')">⬠ Polygon</button>
+<button onclick="finish()">✔ Selesai</button>
+<button onclick="gpsPoint()">📌 Titik GPS</button>
+<button id="b-rec" onclick="rec()">⏺ Rekam</button>
+<button onclick="tog('cp')">🧭 Kompas</button>
+<button onclick="tog('wp');weather()">☁ Cuaca</button>
+<button onclick="$('#file').click()">📂 Impor</button>
+<button onclick="exp('geojson')">💾 GeoJSON</button>
+<button onclick="exp('gpx')">💾 GPX</button>
+</div>
+<input id="file" type="file" hidden multiple accept=".geojson,.json,.kml,.kmz,.gpx,.zip">
+<dialog id="dlg"><form id="frm" method="dialog">
+<b>Atribut</b><br>
+Nama<input name="nama">
+<div id="ptonly">Spesies<input name="spesies">DBH (cm)<input name="dbh" inputmode="decimal">Tinggi (m)<input name="tinggi" inputmode="decimal"></div>
+Catatan<input name="catatan">
+<button value="ok">Simpan</button> <button value="x" formnovalidate>Batal</button>
+</form></dialog>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/togeojson/0.16.0/togeojson.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/shpjs@4.0.4/dist/shp.min.js"></script>
+<script>
+const $=s=>document.querySelector(s),esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const map=L.map('map',{zoomControl:false}).setView([-5.1,119.5],12);
+const bases={
+'Jalan (OSM)':L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap'}),
+'Satelit (Esri)':L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',{maxZoom:19,attribution:'Esri'}),
+'Topografi (OpenTopoMap)':L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',{maxZoom:17,attribution:'OpenTopoMap'})};
+let cur;for(const k in bases)$('#bm').add(new Option(k,k));
+$('#bm').onchange=e=>{cur&&map.removeLayer(cur);cur=bases[e.target.value].addTo(map)};$('#bm').onchange({target:$('#bm')});
+// data
+let fc;try{fc=JSON.parse(localStorage.fc)}catch(_){fc={type:'FeatureCollection',features:[]}}
+const persist=()=>{try{localStorage.fc=JSON.stringify(fc)}catch(_){}};
+const layer=L.geoJSON(null,{style:{color:'#e91e63',weight:3},pointToLayer:(f,ll)=>L.circleMarker(ll,{radius:7,color:'#fff',weight:2,fillColor:'#e91e63',fillOpacity:1}),onEachFeature:(f,l)=>l.bindPopup(()=>pop(f))}).addTo(map);
+const imported=L.featureGroup().addTo(map);
+const render=()=>{layer.clearLayers();layer.addData(fc)};render();
+// geometry
+const R=Math.PI/180;
+function dist(a,b){const dl=(b.lat-a.lat)*R,dg=(b.lng-a.lng)*R,h=Math.sin(dl/2)**2+Math.cos(a.lat*R)*Math.cos(b.lat*R)*Math.sin(dg/2)**2;return 12742000*Math.asin(Math.sqrt(h))}
+function bearing(a,b){const y=Math.sin((b.lng-a.lng)*R)*Math.cos(b.lat*R),x=Math.cos(a.lat*R)*Math.sin(b.lat*R)-Math.sin(a.lat*R)*Math.cos(b.lat*R)*Math.cos((b.lng-a.lng)*R);return(Math.atan2(y,x)/R+360)%360}
+const len=c=>c.reduce((s,p,i)=>i?s+dist({lat:c[i-1][1],lng:c[i-1][0]},{lat:p[1],lng:p[0]}):0,0);
+function area(r){const l0=r.reduce((s,p)=>s+p[1],0)/r.length,k=Math.cos(l0*R)*111320;let a=0;for(let i=0;i<r.length-1;i++)a+=r[i][0]*k*r[i+1][1]*110540-r[i+1][0]*k*r[i][1]*110540;return Math.abs(a)/2}
+function ctr(g){const cs=g.type=='Point'?[g.coordinates]:g.type=='Polygon'?g.coordinates[0]:g.coordinates;return{lng:cs.reduce((s,p)=>s+p[0],0)/cs.length,lat:cs.reduce((s,p)=>s+p[1],0)/cs.length}}
+function pop(f){const p=f.properties||{},g=f.geometry;let s=`<b>${esc(p.nama||'(tanpa nama)')}</b>`;
+for(const[k,l]of[['spesies','Spesies'],['dbh','DBH (cm)'],['tinggi','Tinggi (m)'],['catatan','Catatan']])if(p[k])s+=`<br>${l}: ${esc(p[k])}`;
+if(g.type=='LineString')s+=`<br>Panjang: ${len(g.coordinates).toFixed(0)} m`;
+if(g.type=='Polygon')s+=`<br>Luas: ${(area(g.coordinates[0])/1e4).toFixed(3)} ha`;
+return s+`<br><button onclick="tuju(${f.id})">🧭 Tuju</button> <button onclick="del(${f.id})">🗑 Hapus</button>`}
+function del(id){if(confirm('Hapus fitur ini?')){fc.features=fc.features.filter(f=>f.id!=id);persist();render();map.closePopup()}}
+// drawing
+let mode=null,pts=[];const tmp=L.polyline([],{color:'#ff9800',dashArray:'6'}).addTo(map),tmpm=L.layerGroup().addTo(map);
+const hint=t=>{const h=$('#hint');h.style.display=t?'block':'none';h.textContent=t};
+function setMode(m){mode=mode==m?null:m;pts=[];redraw();for(const b of['point','line','polygon'])$('#b-'+b).classList.toggle('on',mode==b);
+hint(mode?{point:'Ketuk peta untuk menaruh titik',line:'Ketuk peta untuk tiap simpul, lalu ✔ Selesai',polygon:'Ketuk peta untuk tiap sudut, lalu ✔ Selesai'}[mode]:'')}
+function redraw(){tmp.setLatLngs(mode=='polygon'&&pts.length>2?[...pts,pts[0]]:pts);tmpm.clearLayers();pts.forEach(p=>L.circleMarker(p,{radius:4,color:'#ff9800'}).addTo(tmpm))}
+map.on('click',e=>{if(!mode)return;if(mode=='point')return add('Point',[[e.latlng.lng,e.latlng.lat]]);pts.push(e.latlng);redraw()});
+function finish(){if(tracking)return rec();if(mode=='line'&&pts.length>1)add('LineString',pts.map(p=>[p.lng,p.lat]));else if(mode=='polygon'&&pts.length>2)add('Polygon',pts.map(p=>[p.lng,p.lat]));else alert('Belum cukup titik (garis ≥2, polygon ≥3).');}
+function ask(isPt,cb){$('#ptonly').style.display=isPt?'':'none';frm.reset();dlg.showModal();frm.onsubmit=e=>{if(e.submitter&&e.submitter.value=='ok')cb(Object.fromEntries(new FormData(frm)))}}
+function add(type,c){ask(type=='Point',p=>{fc.features.push({type:'Feature',id:Date.now(),properties:p,geometry:{type,coordinates:type=='Point'?c[0]:type=='Polygon'?[[...c,c[0]]]:c}});persist();render();pts=[];redraw()})}
+// GPS
+let me=null,meM,meC,target=null,tline,heading=null,tracking=false,tpts=[];const tl=L.polyline([],{color:'#2196f3',weight:4}).addTo(map);
+function onPos(p){const c=p.coords;me={lat:c.latitude,lng:c.longitude,acc:c.accuracy};
+if(!meM){meM=L.circleMarker(me,{radius:8,color:'#fff',weight:3,fillColor:'#1976d2',fillOpacity:1}).addTo(map);meC=L.circle(me,{radius:c.accuracy,weight:1}).addTo(map);map.setView(me,17)}
+else{meM.setLatLng(me);meC.setLatLng(me).setRadius(c.accuracy)}
+$('#acc').textContent=`GPS ±${c.accuracy.toFixed(0)} m`+(c.altitude!=null?` · ${c.altitude.toFixed(0)} mdpl`:'');
+if(tracking&&c.accuracy<30){tpts.push([me.lng,me.lat]);tl.setLatLngs(tpts.map(p=>[p[1],p[0]]))}upd()}
+if(navigator.geolocation)navigator.geolocation.watchPosition(onPos,e=>$('#acc').textContent='GPS gagal: '+e.message,{enableHighAccuracy:true,maximumAge:0,timeout:20000});
+const locate=()=>me?map.setView(me,Math.max(map.getZoom(),17)):alert('GPS belum dapat sinyal');
+const gpsPoint=()=>me?add('Point',[[me.lng,me.lat]]):alert('GPS belum dapat sinyal');
+function rec(){if(!tracking){if(!me)return alert('GPS belum dapat sinyal');tracking=true;tpts=[];$('#b-rec').classList.add('on');hint('Merekam jalur… tekan ⏺ lagi untuk berhenti')}
+else{tracking=false;$('#b-rec').classList.remove('on');hint('');tl.setLatLngs([]);if(tpts.length>1)add('LineString',tpts);}}
+// compass
+let cOn=false;
+function ori(e){const h=e.webkitCompassHeading??(e.absolute?360-e.alpha:null);if(h!=null){heading=h;upd()}}
+async function startCompass(){if(cOn)return;try{if(DeviceOrientationEvent.requestPermission&&await DeviceOrientationEvent.requestPermission()!='granted')return}catch(_){}
+cOn=true;addEventListener('deviceorientationabsolute',ori,true);addEventListener('deviceorientation',ori,true)}
+function tuju(id){const f=fc.features.find(f=>f.id==id);if(!f)return;const c=ctr(f.geometry);target={...c,name:f.properties.nama||'Titik tujuan'};tline&&map.removeLayer(tline);tline=L.polyline([],{color:'#2196f3',dashArray:'4 8'}).addTo(map);
+$('#cp').style.display='block';startCompass();map.closePopup();upd()}
+function upd(){if(!target||!me)return;const b=bearing(me,target),d=dist(me,target);
+$('#arrow').style.transform=`rotate(${b-(heading||0)}deg)`;
+$('#cinfo').innerHTML=`<b>${esc(target.name)}</b><br>${d>=1000?(d/1000).toFixed(2)+' km':d.toFixed(0)+' m'} · arah ${b.toFixed(0)}°${heading==null?'<br>(kompas HP belum aktif; panah menunjuk arah utara-relatif)':''}`;
+tline.setLatLngs([me,target])}
+const tog=id=>{const e=$('#'+id);e.style.display=e.style.display=='block'?'none':'block';if(id=='cp')startCompass()};
+// weather
+async function weather(){const c=me||map.getCenter();try{const j=await(await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${c.lat}&longitude=${c.lng}&current=temperature_2m,precipitation,wind_speed_10m&hourly=precipitation_probability&forecast_hours=6&timezone=auto`)).json(),h=j.hourly;
+$('#winfo').innerHTML=`${j.current.temperature_2m}°C · angin ${j.current.wind_speed_10m} km/j · hujan sekarang ${j.current.precipitation} mm<br>Peluang hujan: `+h.time.map((t,i)=>t.slice(11,16)+' '+h.precipitation_probability[i]+'%').join(' · ')}catch(e){$('#winfo').textContent='Butuh internet.'}}
+let radar=null;async function toggleRadar(){if(radar){map.removeLayer(radar);radar=null;return}
+try{const j=await(await fetch('https://api.rainviewer.com/public/weather-maps.json')).json(),f=j.radar.past.at(-1);radar=L.tileLayer(j.host+f.path+'/256/{z}/{x}/{y}/2/1_1.png',{opacity:.6,maxNativeZoom:7,maxZoom:19}).addTo(map)}catch(e){alert('Radar butuh internet')}}
+// import / export
+const xml=t=>new DOMParser().parseFromString(t,'text/xml');
+$('#file').onchange=async e=>{for(const f of e.target.files)try{await imp(f)}catch(err){alert(f.name+': '+err.message)}e.target.value=''};
+async function imp(f){const n=f.name.toLowerCase();let g;
+if(/\.(geojson|json)$/.test(n))g=JSON.parse(await f.text());
+else if(n.endsWith('.kml'))g=toGeoJSON.kml(xml(await f.text()));
+else if(n.endsWith('.gpx'))g=toGeoJSON.gpx(xml(await f.text()));
+else if(n.endsWith('.kmz')){const z=await JSZip.loadAsync(f),k=Object.keys(z.files).find(x=>x.toLowerCase().endsWith('.kml'));g=toGeoJSON.kml(xml(await z.files[k].async('string')))}
+else if(n.endsWith('.zip'))g=await shp(await f.arrayBuffer());
+else throw new Error('format belum didukung (v1: GeoJSON, KML, KMZ, GPX, SHP dalam .zip)');
+const l=L.geoJSON(g,{style:{color:'#00897b',weight:2},onEachFeature:(ft,ly)=>{const p=ft.properties||{};ly.bindPopup(Object.keys(p).slice(0,12).map(k=>`${esc(k)}: ${esc(p[k])}`).join('<br>')||'(tanpa atribut)')}}).addTo(imported);
+if(l.getBounds().isValid())map.fitBounds(l.getBounds())}
+function dl(name,txt,type){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([txt],{type}));a.download=name;a.click()}
+function exp(t){if(!fc.features.length)return alert('Belum ada data.');
+if(t=='geojson')return dl('rimbamap.geojson',JSON.stringify(fc),'application/geo+json');
+let s='<?xml version="1.0"?><gpx version="1.1" creator="RimbaMap" xmlns="http://www.topografix.com/GPX/1/1">';
+for(const f of fc.features){const g=f.geometry,n=esc(f.properties.nama||'');
+if(g.type=='Point')s+=`<wpt lat="${g.coordinates[1]}" lon="${g.coordinates[0]}"><name>${n}</name><desc>${esc(f.properties.catatan||'')}</desc></wpt>`;
+else{const c=g.type=='Polygon'?g.coordinates[0]:g.coordinates;s+=`<trk><name>${n}</name><trkseg>`+c.map(p=>`<trkpt lat="${p[1]}" lon="${p[0]}"/>`).join('')+'</trkseg></trk>'}}
+dl('rimbamap.gpx',s+'</gpx>','application/gpx+xml')}
+</script></body></html>
